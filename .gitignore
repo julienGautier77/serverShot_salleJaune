@@ -1,0 +1,5 @@
+configTir.ini
+SauvPosition/*
+!SauvPosition/.gitkeep
+__pycache__/
+*_avant_*.py
