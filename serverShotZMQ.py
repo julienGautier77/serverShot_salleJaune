@@ -25,6 +25,7 @@ import nidaqmx #  https://github.com/ni/nidaqmx-python
 import moteurRSAIFDB
 import uuid
 import zmq
+import json
 
 
 class SERVERGUI(QWidget):
@@ -62,6 +63,10 @@ class SERVERGUI(QWidget):
             self.nbMotorRack.append(len(MList))
             self.listMotor.append(MList)
         print(self.nbMotorRack)
+        # positions lues aupres du serveur moteurs (serveurMoteurZMQ, commande allposition)
+        # au lieu de la base Firebird ; adresse modifiable dans configTir.ini (TIR/motor_server)
+        self.motorServerAddr = str(self.confTir.value('TIR'+"/motor_server", 'tcp://localhost:5555'))
+        self.motorSocket = None
         
 
         self.setup()
@@ -204,7 +209,60 @@ class SERVERGUI(QWidget):
         self.playButton.clicked.connect(lambda: self.ser.publish_camera_command('play'))
         self.stopButton.clicked.connect(lambda: self.ser.publish_camera_command('stop'))
 
-    def allPosition(self, IpAdress):
+    def _motorSocketOpen(self):
+        if self.motorSocket is None:
+            self.motorSocket = zmq.Context.instance().socket(zmq.DEALER)
+            self.motorSocket.setsockopt(zmq.IDENTITY, f"serverShot-{uuid.uuid4().hex[:8]}".encode())
+            self.motorSocket.setsockopt(zmq.RCVTIMEO, 2000)
+            self.motorSocket.setsockopt(zmq.SNDTIMEO, 2000)
+            self.motorSocket.setsockopt(zmq.LINGER, 0)
+            self.motorSocket.connect(self.motorServerAddr)
+        return self.motorSocket
+
+    def _motorSocketReset(self):
+        if self.motorSocket is not None:
+            self.motorSocket.close()
+            self.motorSocket = None
+
+    def positionsRacks(self, listIp):
+        '''Positions de tous les moteurs des racks listIp.
+        Un seul message "<ip>, allposition" par rack au serveur moteurs, qui repond depuis
+        la memoire de PilMotTango (tout le rack lu en une trame RSAI 0x51 toutes les 10 ms).
+        Si le serveur moteurs ne repond pas : lecture dans la base Firebird (ancienne methode).
+        Retourne {ip: (listPosi, listNameMotor, rackName)} ; position = pas * step.
+        '''
+        result = {}
+        try:
+            sock = self._motorSocketOpen()
+            for ip in listIp:
+                sock.send(b'', zmq.SNDMORE)
+                sock.send_string(f"{ip}, allposition")
+            for _ in listIp:
+                sock.recv()  # trame vide
+                txt = sock.recv_string()
+                try:
+                    rep = json.loads(txt)
+                except ValueError:
+                    print('serveur moteurs, reponse allposition : ' + txt.strip())
+                    continue
+                listPosi = [p * st for p, st in zip(rep['pos'], rep['step'])]
+                listName = list(rep['nom'])
+                if len(listName) != len(listPosi):
+                    listName = ['M' + str(i + 1) for i in range(len(listPosi))]
+                if rep.get('connexion', 3) != 3:
+                    print(f"rack {rep['ip']} non connecte au serveur moteurs (etat {rep.get('connexion')})")
+                result[rep['ip']] = (listPosi, listName, rep['rack'])
+        except Exception as e:
+            print('serveur moteurs : pas de reponse allposition (' + str(e) + '), lecture Firebird')
+            self._motorSocketReset()
+        for ip in listIp:
+            if ip not in result:
+                listPosi, listName = self.allPositionFDB(ip)
+                result[ip] = (listPosi, listName, moteurRSAIFDB.nameEquipment(ip))
+        return result
+
+    def allPositionFDB(self, IpAdress):
+        '''ancienne methode : positions lues dans la base Firebird (lent)'''
         listPosi = []
         listNameMotor = []
         IdEquipt = moteurRSAIFDB.rEquipmentIdNbr(IpAdress)
@@ -260,6 +318,9 @@ class SERVERGUI(QWidget):
         # creer npm fichier hdf5
         filenameMot = 'MotorsPosition_' + time.strftime("%Y_%m_%d")
         fichierHDF5 = folderMot + self.sepa + filenameMot + '.hdf5'
+        t0 = time.time()
+        positions = self.positionsRacks([b.ip for b in self.box if b.isChecked()])
+        print(f'positions moteurs lues en {(time.time() - t0) * 1000:.0f} ms')
     
         # Ouvrir/créer le fichier HDF5
         with h5py.File(fichierHDF5, 'a') as hdf_file:
@@ -276,10 +337,9 @@ class SERVERGUI(QWidget):
             # Sauvegarder les positions des moteurs hdf5 
             for b in self.box:
                 if b.isChecked():
-                    listPosi, listNameMotor = self.allPosition(b.ip)
+                    listPosi, listNameMotor, rack_name = positions[b.ip]
                     
                     # Créer un sous-groupe pour ce rack
-                    rack_name = moteurRSAIFDB.nameEquipment(b.ip)
                     rack_group = shoot_group.create_group(f"Rack_{rack_name}")
                     rack_group.attrs['ip'] = b.ip
                     
@@ -294,9 +354,9 @@ class SERVERGUI(QWidget):
 
         for b in self.box:
             if b.isChecked():
-                listPosi, listNameMotor = self.allPosition(b.ip)
+                listPosi, listNameMotor, rack_name = positions[b.ip]
                 i = 0
-                self.file.write('Rack: ' + moteurRSAIFDB.nameEquipment(b.ip) + "  " + str(b.ip)+ "\n" )
+                self.file.write('Rack: ' + str(rack_name) + "  " + str(b.ip)+ "\n" )
                 for mot in listNameMotor:
                     self.file.write(str(mot) + ' : ' + str(listPosi[i]) + "\n")
                     i = i+1
