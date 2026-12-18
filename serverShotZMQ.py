@@ -22,10 +22,10 @@ import sys
 import os
 import qdarkstyle
 import nidaqmx #  https://github.com/ni/nidaqmx-python
-import moteurRSAIFDB
 import uuid
 import zmq
 import json
+import ast
 
 
 class SERVERGUI(QWidget):
@@ -50,23 +50,18 @@ class SERVERGUI(QWidget):
         hostname = _socket.gethostname()
         self.IPAddr = _socket.gethostbyname(hostname)
         
-        #  connection base de données RSAI
-        self.cursor = moteurRSAIFDB.con.cursor()
-        self.listRack = moteurRSAIFDB.rEquipmentList()
-        self.rackName = []
-        self.nbMotorRack = [] # npb de moteur dans les racks 
-        for IP in self.listRack:
-            self.rackName.append(moteurRSAIFDB.nameEquipment(IP))
-        self.listMotor = []
-        for IPadress in self.listRack:
-            MList = moteurRSAIFDB.listMotorName(IPadress)
-            self.nbMotorRack.append(len(MList))
-            self.listMotor.append(MList)
-        print(self.nbMotorRack)
-        # positions lues aupres du serveur moteurs (serveurMoteurZMQ, commande allposition)
-        # au lieu de la base Firebird ; adresse modifiable dans configTir.ini (TIR/motor_server)
+        # racks et moteurs : demandes au serveur moteurs (serveurMoteurZMQ), plus de base Firebird
+        # adresse modifiable dans configTir.ini (TIR/motor_server)
         self.motorServerAddr = str(self.confTir.value('TIR'+"/motor_server", 'tcp://localhost:5555'))
         self.motorSocket = None
+        # racks decoches par defaut (ip separees par des virgules) : TIR/racks_decoches
+        # Compresseur_12a (10.0.3.30) : sa 3e connexion Modbus est prise par un autre programme
+        dec = self.confTir.value('TIR'+"/racks_decoches", '10.0.3.30')
+        if isinstance(dec, str):
+            dec = dec.split(',')
+        self.racksDecoches = [str(d).strip() for d in dec if str(d).strip()]
+        self.initRacks()
+        print(self.nbMotorRack)
         
 
         self.setup()
@@ -164,6 +159,8 @@ class SERVERGUI(QWidget):
         i = 0 
         for name in self.rackName: # create QCheckbox for each rack
             self.box.append(checkBox(name=str(name), ip=self.listRack[i], parent=self))
+            if self.listRack[i] in self.racksDecoches:
+                self.box[i].setChecked(False)
             hboxRack.addWidget(self.box[i])
             i+=1
 
@@ -192,6 +189,8 @@ class SERVERGUI(QWidget):
         vbox1.addWidget(widgetCam)
         self.butt = QPushButton('Test Trig')
         self.vbox.addWidget(self.butt)
+        self.labelTemps = QLabel('Derniere sauvegarde des positions : -')
+        self.vbox.addWidget(self.labelTemps)
         spacer = QSpacerItem(20, 50, QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Expanding)
         vbox1.addSpacerItem(spacer)
         vbox1.addLayout(self.vbox)
@@ -213,7 +212,7 @@ class SERVERGUI(QWidget):
         if self.motorSocket is None:
             self.motorSocket = zmq.Context.instance().socket(zmq.DEALER)
             self.motorSocket.setsockopt(zmq.IDENTITY, f"serverShot-{uuid.uuid4().hex[:8]}".encode())
-            self.motorSocket.setsockopt(zmq.RCVTIMEO, 2000)
+            self.motorSocket.setsockopt(zmq.RCVTIMEO, 5000)
             self.motorSocket.setsockopt(zmq.SNDTIMEO, 2000)
             self.motorSocket.setsockopt(zmq.LINGER, 0)
             self.motorSocket.connect(self.motorServerAddr)
@@ -224,22 +223,51 @@ class SERVERGUI(QWidget):
             self.motorSocket.close()
             self.motorSocket = None
 
+    def _motorAsk(self, listMsg):
+        """envoie les messages au serveur moteurs et renvoie les reponses (meme ordre d'envoi non garanti)"""
+        sock = self._motorSocketOpen()
+        for m in listMsg:
+            sock.send(b'', zmq.SNDMORE)
+            sock.send_string(m)
+        reps = []
+        for _ in listMsg:
+            sock.recv()  # trame vide
+            reps.append(sock.recv_string())
+        return reps
+
+    def initRacks(self):
+        """liste des racks, noms des racks et des moteurs, demandes au serveur moteurs
+        (on attend qu'il reponde : il peut demarrer en meme temps que ce programme)"""
+        self.listRack = []
+        self.rackName = []
+        self.nbMotorRack = []
+        self.listMotor = []
+        for essai in range(30):
+            try:
+                self.listRack = [str(ip) for ip in ast.literal_eval(self._motorAsk(['listRack'])[0].strip())]
+                break
+            except Exception as e:
+                print('serveur moteurs ' + self.motorServerAddr + ' : pas de reponse (' + str(e) + ')')
+                self._motorSocketReset()
+        positions = self.positionsRacks(self.listRack)
+        for ip in self.listRack:
+            listPosi, listName, rack = positions.get(ip, ([], [], ip))
+            self.rackName.append(rack)
+            self.nbMotorRack.append(len(listName))
+            self.listMotor.append(listName)
+
     def positionsRacks(self, listIp):
         '''Positions de tous les moteurs des racks listIp.
-        Un seul message "<ip>, allposition" par rack au serveur moteurs, qui repond depuis
-        la memoire de PilMotTango (tout le rack lu en une trame RSAI 0x51 toutes les 10 ms).
-        Si le serveur moteurs ne repond pas : lecture dans la base Firebird (ancienne methode).
+        Un seul message "<ip>, allposition" par rack au serveur moteurs, qui lit tout le rack
+        en une trame Modbus (fonction RSAI 0x51). Plus de base Firebird.
         Retourne {ip: (listPosi, listNameMotor, rackName)} ; position = pas * step.
+        Un rack absent du resultat : pas de reponse du serveur moteurs.
         '''
         result = {}
+        if not listIp:
+            return result
         try:
-            sock = self._motorSocketOpen()
-            for ip in listIp:
-                sock.send(b'', zmq.SNDMORE)
-                sock.send_string(f"{ip}, allposition")
-            for _ in listIp:
-                sock.recv()  # trame vide
-                txt = sock.recv_string()
+            for txt in self._motorAsk([f"{ip}, allposition" for ip in listIp]):
                 try:
                     rep = json.loads(txt)
                 except ValueError:
@@ -253,35 +281,10 @@ class SERVERGUI(QWidget):
                     print(f"rack {rep['ip']} non connecte au serveur moteurs (etat {rep.get('connexion')})")
                 result[rep['ip']] = (listPosi, listName, rep['rack'])
         except Exception as e:
-            print('serveur moteurs : pas de reponse allposition (' + str(e) + '), lecture Firebird')
+            print('serveur moteurs : pas de reponse allposition (' + str(e) + ')')
             self._motorSocketReset()
-        for ip in listIp:
-            if ip not in result:
-                listPosi, listName = self.allPositionFDB(ip)
-                result[ip] = (listPosi, listName, moteurRSAIFDB.nameEquipment(ip))
         return result
 
-    def allPositionFDB(self, IpAdress):
-        '''ancienne methode : positions lues dans la base Firebird (lent)'''
-        listPosi = []
-        listNameMotor = []
-        IdEquipt = moteurRSAIFDB.rEquipmentIdNbr(IpAdress)
-        index = self.listRack.index(IpAdress)
-        nbMot=self.nbMotorRack[index]
-        for NoMotor in range(1, nbMot+1):
-            # print(NoMotor)
-            NoMod = moteurRSAIFDB.getSlotNumber(NoMotor)
-            NoAxis = moteurRSAIFDB.getAxisNumber(NoMotor)
-            PkIdTbBoc = moteurRSAIFDB.readPkModBim2BOC(self.cursor, IdEquipt, NoMod, NoAxis, FlgReadWrite=1)
-            pos = moteurRSAIFDB.getValueWhere1ConditionAND(self.cursor, "TbBim2BOC_1Axis_R", "PosAxis", "PkId", str(PkIdTbBoc))
-            step = moteurRSAIFDB.rStepperParameter(self.cursor, PkIdTbBoc, NoMotor, 1106)
-            listPosi.append(pos*step)
-            name = moteurRSAIFDB.rStepperParameter(self.cursor, PkIdTbBoc, NoMotor, 2)
-            listNameMotor.append(name)
-            # print('list posi',listPosi)
-     
-        return listPosi, listNameMotor
-    
     def clik(self):
         print('click')
         sender = QtCore.QObject.sender(self)
@@ -303,6 +306,7 @@ class SERVERGUI(QWidget):
         self.savePostionMotor()
 
     def savePostionMotor(self):   # save motor postion 
+        t0 = time.time()
         foldernameMot = time.strftime("%Y_%m_%d")  # Save in a new folder with the time as namefile
         pathMain = self.pathBoxMain.text()
         folderMot = pathMain + '/' + foldernameMot
@@ -318,9 +322,13 @@ class SERVERGUI(QWidget):
         # creer npm fichier hdf5
         filenameMot = 'MotorsPosition_' + time.strftime("%Y_%m_%d")
         fichierHDF5 = folderMot + self.sepa + filenameMot + '.hdf5'
-        t0 = time.time()
+        tLec = time.time()
         positions = self.positionsRacks([b.ip for b in self.box if b.isChecked()])
-        print(f'positions moteurs lues en {(time.time() - t0) * 1000:.0f} ms')
+        tLec = time.time() - tLec
+        for b in self.box:
+            if b.isChecked() and b.ip not in positions:
+                positions[b.ip] = ([], [], b.name)
+                self.file.write('Rack: ' + str(b.name) + "  " + str(b.ip) + " : pas de reponse du serveur moteurs\n")
     
         # Ouvrir/créer le fichier HDF5
         with h5py.File(fichierHDF5, 'a') as hdf_file:
@@ -342,6 +350,8 @@ class SERVERGUI(QWidget):
                     # Créer un sous-groupe pour ce rack
                     rack_group = shoot_group.create_group(f"Rack_{rack_name}")
                     rack_group.attrs['ip'] = b.ip
+                    if not listPosi:
+                        rack_group.attrs['erreur'] = 'pas de reponse du serveur moteurs'
                     
                     # Sauvegarder chaque moteur
                     for i, (mot, pos) in enumerate(zip(listNameMotor, listPosi)):
@@ -364,6 +374,13 @@ class SERVERGUI(QWidget):
             self.file.write(' ' + "\n") 
         self.file.write('' + "\n")      
         self.file.close()
+        dt = time.time() - t0
+        print(f'positions moteurs : lecture {tLec * 1000:.0f} ms, lecture + ecriture {dt * 1000:.0f} ms')
+        try:
+            self.labelTemps.setText(f'Derniere sauvegarde des positions (tir {self.old_value}) : lecture {tLec * 1000:.0f} ms, '
+                                    f'lecture + ecriture {dt * 1000:.0f} ms')
+        except Exception:
+            pass
         
     def PathButtonChanged(self):
         self.pathMain = str(QFileDialog.getExistingDirectory())
@@ -410,7 +427,7 @@ class SERVERGUI(QWidget):
         """ when closing the window
         """
         self.ser.stopThread()
-        moteurRSAIFDB.closeConnection()
+        self._motorSocketReset()
         self.daq.stopThread()
         self.serTCP.stopThread()
         time.sleep(2)
