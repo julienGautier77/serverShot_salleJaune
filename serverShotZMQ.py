@@ -23,6 +23,7 @@ import os
 import qdarkstyle
 import nidaqmx #  https://github.com/ni/nidaqmx-python
 import uuid
+import traceback
 import zmq
 import json
 import ast
@@ -291,12 +292,14 @@ class SERVERGUI(QWidget):
         print(str(sender.objectName()))
     
     def Action(self):
+        self.shotTime = time.strftime("%Y%m%d_%H%M%S")
         self.nbShoot.setValue(int(self.old_value+1))  # le tri a eu lieu  on +1 le tir
         self.savePostionMotor()
 
     def ChangeTrig(self, trigShot):
 
         print('receive new trig')
+        self.shotTime = time.strftime("%Y%m%d_%H%M%S")
         # self.NIShoot.setValue(trigShot)
         self.old_value = self.nbShoot.value()  # self.old_value numero du tir en cours
         # on envoi a la camera old_value c'est a dire le tir en cour (le trig arrive 100ms avant le tir et la camera prend du tps a lire)
@@ -307,81 +310,97 @@ class SERVERGUI(QWidget):
 
     def savePostionMotor(self):   # save motor postion 
         t0 = time.time()
-        foldernameMot = time.strftime("%Y_%m_%d")  # Save in a new folder with the time as namefile
-        pathMain = self.pathBoxMain.text()
-        folderMot = pathMain + '/' + foldernameMot
-        print("folder '%s' " % folderMot)
-        if not os.path.isdir(folderMot):
-            os.mkdir(folderMot)
-        filenameMot = 'MotorsPosition_' + time.strftime("%Y_%m_%d")
-        self.fichier = folderMot + self.sepa + filenameMot + '.txt'
-        self.file = open(self.fichier, "a")
-        date = time.strftime("%Y/%m/%d @ %H:%M:%S")
-        self.file.write('Shoot number : '+str(self.old_value) + ' done the ' + date + "\n")
-        self.file.write("Position Motors :" + "\n")
-        # creer npm fichier hdf5
-        filenameMot = 'MotorsPosition_' + time.strftime("%Y_%m_%d")
-        fichierHDF5 = folderMot + self.sepa + filenameMot + '.hdf5'
         tLec = time.time()
         positions = self.positionsRacks([b.ip for b in self.box if b.isChecked()])
         tLec = time.time() - tLec
-        for b in self.box:
-            if b.isChecked() and b.ip not in positions:
-                positions[b.ip] = ([], [], b.name)
-                self.file.write('Rack: ' + str(b.name) + "  " + str(b.ip) + " : pas de reponse du serveur moteurs\n")
-    
-        # Ouvrir/créer le fichier HDF5
-        with h5py.File(fichierHDF5, 'a') as hdf_file:
-            # Créer un groupe pour ce tir avec timestamp
-            timestamp = time.strftime("%Y/%m/%d @ %H:%M:%S")
-            group_name = f"Shoot_{self.old_value}_{time.strftime('%H%M%S')}"
-            shoot_group = hdf_file.create_group(group_name)
-            
-            # Sauvegarder les métadonnées
-            shoot_group.attrs['shoot_number'] = int(self.old_value)
-            shoot_group.attrs['timestamp'] = timestamp
-            shoot_group.attrs['date'] = time.strftime("%Y/%m/%d @ %H:%M:%S")
-            
-            # Sauvegarder les positions des moteurs hdf5 
-            for b in self.box:
-                if b.isChecked():
-                    listPosi, listNameMotor, rack_name = positions[b.ip]
-                    
-                    # Créer un sous-groupe pour ce rack
-                    rack_group = shoot_group.create_group(f"Rack_{rack_name}")
-                    rack_group.attrs['ip'] = b.ip
-                    if not listPosi:
-                        rack_group.attrs['erreur'] = 'pas de reponse du serveur moteurs'
-                    
-                    # Sauvegarder chaque moteur
-                    for i, (mot, pos) in enumerate(zip(listNameMotor, listPosi)):
-                        motor_dataset = rack_group.create_dataset(
-                            f"motor_{i}_{mot}", 
-                            data=pos
-                        )
-                        motor_dataset.attrs['name'] = mot
-                        motor_dataset.attrs['position'] = pos
-
-        for b in self.box:
-            if b.isChecked():
-                listPosi, listNameMotor, rack_name = positions[b.ip]
-                i = 0
-                self.file.write('Rack: ' + str(rack_name) + "  " + str(b.ip)+ "\n" )
-                for mot in listNameMotor:
-                    self.file.write(str(mot) + ' : ' + str(listPosi[i]) + "\n")
-                    i = i+1
-
-            self.file.write(' ' + "\n") 
-        self.file.write('' + "\n")      
-        self.file.close()
+        pathMain = self.pathBoxMain.text()
+        pathSecours = str(self.p.parent) + self.sepa + 'SauvPosition'
+        erreur = ''
+        try:
+            self.ecritPositions(pathMain, positions)
+        except Exception as e:
+            # dossier principal inaccessible (disque reseau absent...) : on ecrit en local pour ne pas perdre le tir
+            erreur = f'{pathMain} inaccessible ({e})'
+            traceback.print_exc()
+            try:
+                self.ecritPositions(pathSecours, positions)
+                erreur += f' -> positions sauvees dans {pathSecours}'
+            except Exception as e2:
+                erreur += f' ; secours impossible ({e2}) : POSITIONS NON SAUVEES'
+                traceback.print_exc()
         dt = time.time() - t0
         print(f'positions moteurs : lecture {tLec * 1000:.0f} ms, lecture + ecriture {dt * 1000:.0f} ms')
         try:
-            self.labelTemps.setText(f'Derniere sauvegarde des positions (tir {self.old_value}) : lecture {tLec * 1000:.0f} ms, '
-                                    f'lecture + ecriture {dt * 1000:.0f} ms')
+            if erreur:
+                self.labelTemps.setStyleSheet('color: white; background-color: #d32f2f; font-weight: bold;')
+                self.labelTemps.setText(f'Tir {self.old_value} : {erreur}')
+            else:
+                self.labelTemps.setStyleSheet('')
+                self.labelTemps.setText(f'Derniere sauvegarde des positions (tir {self.old_value}) : lecture {tLec * 1000:.0f} ms, '
+                                        f'lecture + ecriture {dt * 1000:.0f} ms')
         except Exception:
             pass
-        
+
+    def ecritPositions(self, pathMain, positions):
+        """ecrit les positions du tir self.old_value dans <pathMain>/<date>/MotorsPosition_<date>.txt et .hdf5"""
+        foldernameMot = time.strftime("%Y_%m_%d")  # Save in a new folder with the time as namefile
+        folderMot = pathMain + '/' + foldernameMot
+        print("folder '%s' " % folderMot)
+        os.makedirs(folderMot, exist_ok=True)
+        filenameMot = 'MotorsPosition_' + time.strftime("%Y_%m_%d")
+        self.fichier = folderMot + self.sepa + filenameMot + '.txt'
+        fichierHDF5 = folderMot + self.sepa + filenameMot + '.hdf5'
+        positions = dict(positions)
+        with open(self.fichier, "a") as f:
+            date = time.strftime("%Y/%m/%d @ %H:%M:%S")
+            f.write('Shoot number : '+str(self.old_value) + ' done the ' + date + "\n")
+            f.write("Position Motors :" + "\n")
+            for b in self.box:
+                if b.isChecked() and b.ip not in positions:
+                    positions[b.ip] = ([], [], b.name)
+                    f.write('Rack: ' + str(b.name) + "  " + str(b.ip) + " : pas de reponse du serveur moteurs\n")
+
+            # Ouvrir/créer le fichier HDF5
+            with h5py.File(fichierHDF5, 'a') as hdf_file:
+                # Créer un groupe pour ce tir avec timestamp
+                timestamp = time.strftime("%Y/%m/%d @ %H:%M:%S")
+                group_name = f"Shoot_{self.old_value}_{time.strftime('%H%M%S')}"
+                shoot_group = hdf_file.create_group(group_name)
+
+                # Sauvegarder les métadonnées
+                shoot_group.attrs['shoot_number'] = int(self.old_value)
+                shoot_group.attrs['timestamp'] = timestamp
+                shoot_group.attrs['date'] = time.strftime("%Y/%m/%d @ %H:%M:%S")
+
+                # Sauvegarder les positions des moteurs hdf5 
+                for b in self.box:
+                    if b.isChecked():
+                        listPosi, listNameMotor, rack_name = positions[b.ip]
+
+                        # Créer un sous-groupe pour ce rack
+                        rack_group = shoot_group.create_group(f"Rack_{rack_name}")
+                        rack_group.attrs['ip'] = b.ip
+                        if not listPosi:
+                            rack_group.attrs['erreur'] = 'pas de reponse du serveur moteurs'
+
+                        # Sauvegarder chaque moteur
+                        for i, (mot, pos) in enumerate(zip(listNameMotor, listPosi)):
+                            motor_dataset = rack_group.create_dataset(
+                                f"motor_{i}_{mot}", 
+                                data=pos
+                            )
+                            motor_dataset.attrs['name'] = mot
+                            motor_dataset.attrs['position'] = pos
+
+            for b in self.box:
+                if b.isChecked():
+                    listPosi, listNameMotor, rack_name = positions[b.ip]
+                    f.write('Rack: ' + str(rack_name) + "  " + str(b.ip)+ "\n" )
+                    for mot, pos in zip(listNameMotor, listPosi):
+                        f.write(str(mot) + ' : ' + str(pos) + "\n")
+                    f.write(' ' + "\n")
+            f.write('' + "\n")
+
     def PathButtonChanged(self):
         self.pathMain = str(QFileDialog.getExistingDirectory())
         self.pathBoxMain.setText(self.pathMain)
@@ -393,9 +412,13 @@ class SERVERGUI(QWidget):
         self.ser.publish_shoot_event(self.old_value)
 
     def pathBoxChanged(self):
-        print(self.pathMain.text())
+        # chemin tape a la main dans le champ Path
+        self.pathMain = self.pathBoxMain.text()
         self.confTir.setValue('TIR'+'/pathMain', self.pathMain)
-        self.ser.update_all_client_paths(base_path=self.pathMain)
+        try:
+            self.ser.update_all_client_paths(base_path=self.pathMain)
+        except Exception as e:
+            print('path clients :', e)
 
     def nbShootEdit(self):
         self.old_value = self.nbShoot.value()
@@ -561,24 +584,17 @@ class ZMQSERVER(QtCore.QThread):
 
     def _check_client_timeouts(self,curent_time):
         # verifie quels client n'a pas envoyer de heratbeat
-        disconnected_clients = []
-        client_id = None
         for client_id, last_seen in list(self.client_last_seen.items()):
-            if curent_time-last_seen > self.client_timeout:
-                disconnected_clients.append(client_id)
-        
-                 # supprime les client deconnectés
-        
-                if client_id:
-                    self.client_last_seen.pop(client_id,None)
-                    print('client deconnecté',client_id)
-                    # supprime l'ui du client
-                    label, checkbox, Hcam, pathBox, buttonPath = self.client_widget.pop(client_id)
-                    label.deleteLater()
-                    checkbox.deleteLater()
-                    pathBox.deleteLater()
-                    buttonPath.deleteLater() 
-                    #self._remove_client_ui(client_id)
+            if curent_time - last_seen > self.client_timeout:
+                self.client_last_seen.pop(client_id, None)
+                print('client deconnecté', client_id)
+                # les widgets se suppriment dans le thread de la fenetre (Qt), pas dans ce thread
+                QtCore.QMetaObject.invokeMethod(
+                    self,
+                    '_remove_client_ui',
+                    QtCore.Qt.ConnectionType.QueuedConnection,
+                    QtCore.Q_ARG(str, client_id)
+                )
 
             # QtCore.QTimer.singleShot(1000, lambda cid=client_id: self._remove_client_ui(cid))
 
@@ -724,6 +740,8 @@ class ZMQSERVER(QtCore.QThread):
             checkbox.deleteLater()
             pathBox.deleteLater()
             buttonPath.deleteLater()
+            self.parent.vCamBox.removeItem(Hcam)
+            Hcam.deleteLater()
     
     def publish_shoot_event(self, shoot_number):
         """
@@ -966,7 +984,7 @@ class CLIENTTHREAD(QtCore.QThread):
                                         self.client_socket.send(number.encode())
         
                                     elif msgReceived == 'idShoot?':
-                                        numberId = str(self.parent.parent.old_value)  +"@"+self.parent.date2 # send the shoot nuber not the n+1
+                                        numberId = str(self.parent.parent.old_value) + "@" + str(getattr(self.parent.parent, 'shotTime', '')) # numero du tir @ AAAAMMJJ_HHMMSS du trig
                                         self.client_socket.send(numberId.encode())
 
                             except:
